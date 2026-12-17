@@ -89,3 +89,15 @@ def approved_intent(repo: Repo, intent_id: str, *scope: str, non_goals: tuple[st
     assert out.returncode == 0, out.stderr
     out = repo.tether("intent", "approve", intent_id, "--use")
     assert out.returncode == 0, out.stderr
+
+
+@pytest.fixture
+def remote(ready: Repo, tmp_path: Path) -> Repo:
+    """A ready repo with a bare remote that already has the setup commits."""
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+    ready.git("remote", "add", "origin", str(bare))
+    # The setup commits predate tether's hooks' intents; push them with an override.
+    out = ready.git("push", "origin", "main", check=False, env={"TETHER_OVERRIDE": "initial setup"})
+    assert out.returncode == 0, out.stderr
+    return ready

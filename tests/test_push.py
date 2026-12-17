@@ -1,21 +1,6 @@
 import sqlite3
-import subprocess
-from pathlib import Path
-
-import pytest
 
 from conftest import Repo, approved_intent
-
-
-@pytest.fixture
-def remote(ready: Repo, tmp_path: Path) -> Repo:
-    bare = tmp_path / "remote.git"
-    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
-    ready.git("remote", "add", "origin", str(bare))
-    # The setup commits predate tether's hooks' intents; push them with an override.
-    out = ready.git("push", "origin", "main", check=False, env={"TETHER_OVERRIDE": "initial setup"})
-    assert out.returncode == 0, out.stderr
-    return ready
 
 
 def test_clean_push_is_allowed(remote: Repo) -> None:

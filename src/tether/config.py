@@ -15,16 +15,28 @@ DEFAULT_CONFIG = """\
 scope_threshold: 0.2        # pre-push blocks commits whose scope drift is above this
 require_intent: true        # pre-push blocks commits with no Intent-Id trailer
 block_on_dependencies: true # pre-push blocks commits that add dependencies
+block_on_patterns: true     # pre-push blocks commits that add banned patterns
 """
 
 PATTERNS_STUB = """\
-# Pattern registry (not implemented yet). Each entry is approved or banned.
-# - id: no-raw-sql
-#   status: banned
-#   detect: {regex: "cursor\\\\.execute\\\\(f\\""}
-#   instead: "Use the query builder in src/db/query.py"
-#   example: src/db/query.py
-#   reason: "Raw f-string SQL caused incident INC-123"
+# Pattern registry: approved patterns to copy, banned patterns to stop spreading.
+# Banned patterns need a regex (Python syntax, matched per line). `paths` is
+# optional and takes globs; without it the pattern applies to every file.
+# After adding a banned pattern, run `tether ratchet --update` to record today's
+# count. From then on the count can only go down.
+#
+# patterns:
+#   - id: no-fstring-sql
+#     status: banned
+#     regex: 'execute\\(f"'
+#     paths: ["src/**/*.py"]
+#     instead: "Use parameterized queries via db.query()"
+#     example: src/db/query.py
+#     reason: "f-string SQL is an injection risk"
+#   - id: logging
+#     status: approved
+#     example: src/app/log.py
+#     reason: "Use the shared logger, not print()"
 patterns: []
 """
 
@@ -43,6 +55,7 @@ class Config:
     scope_threshold: float = 0.2
     require_intent: bool = True
     block_on_dependencies: bool = True
+    block_on_patterns: bool = True
 
 
 def tether_dir(root: Path) -> Path:
@@ -70,4 +83,5 @@ def load_config(root: Path) -> Config:
         scope_threshold=float(data.get("scope_threshold", 0.2)),
         require_intent=bool(data.get("require_intent", True)),
         block_on_dependencies=bool(data.get("block_on_dependencies", True)),
+        block_on_patterns=bool(data.get("block_on_patterns", True)),
     )

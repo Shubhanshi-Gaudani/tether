@@ -2,29 +2,31 @@
 
 Scope drift is deterministic only (no model calls):
   * files changed outside the intent's scope
-  * new dependencies added to common manifests
+  * new dependencies added to common manifests (version changes don't count)
   * missing, unapproved or tampered intents
+  * banned patterns the commit adds on net (see patterns.py)
+
+Merge commits are exempt: their changes were checked in the commits being merged.
 
 Score: 0.0 means the commit matches its intent, 1.0 means unrelated or unknown.
   score = min(1, out_of_scope_files / files_changed + 0.25 * new_dependencies)
 Commits with a missing, unapproved or tampered intent score 1.0.
+Pattern violations are separate findings and don't change the score.
 """
 
 from __future__ import annotations
 
-import fnmatch
 import re
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from tether import gitutil, intents
+from tether import globs, gitutil, intents, patterns
 from tether.config import TETHER_DIR
 from tether.store import Finding, Store
 
-GLOB_CHARS = set("*?[")
 DEPENDENCY_PENALTY = 0.25
 
-# Regexes over added lines (+) of a unified diff, per manifest type.
+# Regexes over the added (+) and removed (-) lines of a unified diff, per manifest type.
 _REQ_LINE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.\-\[\]]*)\s*([<>=!~;@ ].*)?$")
 _PYPROJECT_DEP = re.compile(r"^\s*['\"]([A-Za-z0-9][A-Za-z0-9_.\-\[\]]*)\s*([<>=!~;@ ][^'\"]*)?['\"],?\s*$")
 _POETRY_DEP = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9_.\-]*)\s*=\s*['\"{]")
@@ -49,31 +51,36 @@ class CommitReport:
 
 
 def in_scope(path: str, scope: list[str]) -> bool:
-    for entry in scope:
-        entry = entry.strip()
-        if not entry:
-            continue
-        if any(ch in entry for ch in GLOB_CHARS):
-            if fnmatch.fnmatchcase(path, entry) or PurePosixPath(path).match(entry):
-                return True
-            continue
-        normalized = entry.rstrip("/")
-        if path == normalized or path.startswith(normalized + "/"):
-            return True
-    return False
+    return globs.match_any(path, scope)
 
 
-def _added_lines(patch: str) -> list[str]:
+def _diff_lines(patch: str, sign: str) -> list[str]:
+    marker = sign * 3
     return [
         line[1:]
         for line in patch.splitlines()
-        if line.startswith("+") and not line.startswith("+++")
+        if line.startswith(sign) and not line.startswith(marker)
     ]
 
 
 def added_dependencies(root: Path, sha: str, path: str) -> list[str]:
+    """Dependency names that appear in added lines but not in removed ones.
+
+    A version bump removes `requests==2.0` and adds `requests==2.1`; the name is on
+    both sides, so it isn't a new dependency.
+    """
+    patch = gitutil.file_patch(root, sha, path)
+    added = _dependency_names(path, _diff_lines(patch, "+"))
+    removed = {name.lower() for name in _dependency_names(path, _diff_lines(patch, "-"))}
+    new: list[str] = []
+    for name in added:
+        if name.lower() not in removed and name not in new:
+            new.append(name)
+    return new
+
+
+def _dependency_names(path: str, lines: list[str]) -> list[str]:
     name = PurePosixPath(path).name
-    lines = _added_lines(gitutil.file_patch(root, sha, path))
     deps: list[str] = []
     if re.match(r"requirements.*\.txt$", name) or name == "constraints.txt":
         for line in lines:
@@ -112,10 +119,13 @@ def _mentions_dependencies(intent: intents.Intent) -> bool:
 
 
 def analyze_commit(root: Path, sha: str) -> CommitReport:
+    subject = gitutil.commit_subject(root, sha)
+    if gitutil.is_merge(root, sha):
+        return CommitReport(sha, subject, gitutil.intent_trailer(root, sha), [], 0.0)
+
     # tether's own metadata (intents, registry, config) never counts as drift.
     all_files = gitutil.changed_files(root, sha)
     files = [f for f in all_files if not f.startswith(TETHER_DIR + "/")]
-    subject = gitutil.commit_subject(root, sha)
     intent_id = gitutil.intent_trailer(root, sha)
 
     if all_files and not files:
@@ -152,9 +162,25 @@ def analyze_commit(root: Path, sha: str) -> CommitReport:
                 Finding("new_dependency", dep_severity, f"adds dependency '{dep}'", path)
             )
 
+    findings.extend(pattern_findings(root, sha, files))
+
     ratio = len(out_of_scope) / len(files) if files else 0.0
     score = min(1.0, ratio + DEPENDENCY_PENALTY * dep_count)
     return CommitReport(sha, subject, intent_id, files, round(score, 3), findings)
+
+
+def pattern_findings(root: Path, sha: str, files: list[str]) -> list[Finding]:
+    try:
+        registry = patterns.load_at(root, sha)
+    except patterns.RegistryError as exc:
+        return [Finding("registry_invalid", "medium", f"patterns.yaml is invalid: {exc}")]
+    findings: list[Finding] = []
+    for v in patterns.commit_violations(root, sha, registry, files):
+        message = f"adds banned pattern '{v.pattern.id}' ({v.added} line(s))"
+        if v.pattern.instead:
+            message += f"; instead: {v.pattern.instead}"
+        findings.append(Finding("pattern_violation", "high", message, v.path, rule=v.pattern.id))
+    return findings
 
 
 def check(root: Path, store: Store, commits: list[str]) -> list[CommitReport]:

@@ -11,15 +11,18 @@ agent. tether moves human judgment to where it's cheap and measurable:
    with a hash so it can't be quietly rewritten to match the code.
 2. **Measure drift.** Every commit is tied to its intent with an `Intent-Id:`
    trailer, and tether scores how far the change strayed from what was asked.
-3. **Gate the push.** Commits that drift past a threshold, add dependencies nobody
-   asked for, or have no approved intent are blocked at `git push`, with an
-   override that records who overrode it and why.
+3. **Stop bad patterns from spreading.** A registry names approved patterns to copy
+   and banned patterns to stop. A ratchet records how many instances of each banned
+   pattern exist, and that number can only go down.
+4. **Gate the push.** Commits that drift past a threshold, add dependencies or
+   banned patterns nobody asked for, or have no approved intent are blocked at
+   `git push`, with an override that records who overrode it and why.
 
 Everything is local-first: git hooks plus a SQLite database in `.tether/`.
 
-> Status: early. Intent locking and deterministic scope drift work today.
-> Behavior drift, the pattern registry and ratchet, and owner digests are designed
-> in [DESIGN.md](DESIGN.md) but not built yet.
+> Status: early. Intent locking, scope drift, and the pattern registry and ratchet
+> work today. Behavior drift and owner digests are designed in
+> [DESIGN.md](DESIGN.md) but not built yet.
 
 ## Install
 
@@ -69,6 +72,49 @@ EOF
 If an intent is too vague to check (no scope or no acceptance checks), `approve`
 refuses and asks a clarifying question instead.
 
+## Patterns and the ratchet
+
+Add patterns to `.tether/patterns.yaml`:
+
+```yaml
+patterns:
+  - id: no-print
+    status: banned
+    regex: '^\s*print\('           # Python regex, matched per line
+    paths: ["src/**/*.py"]          # optional globs; default is every file
+    instead: "Use log() from src/log.py"
+    example: src/log.py
+    reason: "print() output is lost in production"
+  - id: logger
+    status: approved
+    example: src/log.py
+```
+
+Then record today's counts and generate the agent guide:
+
+```bash
+tether ratchet --update    # baseline each banned pattern at its current count
+tether context             # write .tether/AGENTS.md for your coding agent
+git add .tether && git commit -m "Add pattern registry"
+```
+
+From then on:
+
+- A commit that adds a banned pattern on net gets a `pattern_violation` finding.
+  Moving existing code between files doesn't count.
+- `git push` is blocked if a banned pattern's count is above its ratchet limit, if
+  the pushed `ratchet.json` raises a limit, or if a banned pattern was removed or
+  unbanned. Limits and bans come from what the remote already has, so a push can't
+  loosen its own rules.
+- After cleaning up, `tether ratchet --update` lowers the limits. It never raises
+  them.
+- Counts cover tracked files (committed, or staged with `git add`). New untracked
+  files aren't counted, so limits match what's in git; `tether ratchet` and
+  `tether patterns scan` list any untracked files that contain banned patterns.
+- `.tether/AGENTS.md` lists approved examples to copy, banned patterns with their
+  alternatives, and the files that still contain banned patterns, so agents don't
+  copy them. Point your agent at it from `CLAUDE.md` or `AGENTS.md`.
+
 ## Commands
 
 | Command | What it does |
@@ -81,6 +127,10 @@ refuses and asks a clarifying question instead.
 | `tether check [REV or A..B] [--strict]` | Measure scope drift and store a report. |
 | `tether status` | Show open findings. |
 | `tether resolve <finding-id>` | Mark a finding resolved. |
+| `tether patterns list` | Show approved and banned patterns, with current counts and limits. |
+| `tether patterns scan` | Show which files contain each banned pattern. |
+| `tether ratchet [--update]` | Compare counts with limits; `--update` baselines new patterns and lowers limits. |
+| `tether context` | Write `.tether/AGENTS.md` for coding agents. |
 
 ## What tether measures today
 
@@ -95,9 +145,15 @@ score = min(1, files_outside_scope / files_changed + 0.25 × new_dependencies)
 | `out_of_scope`: a changed file isn't covered by the intent's scope | medium |
 | `new_dependency`: a dependency was added to `requirements*.txt`, `pyproject.toml`, `package.json`, `go.mod` or `Cargo.toml` | high if the intent's non-goals or constraints mention dependencies, else medium |
 | `missing_intent`, `unapproved_intent`, `unknown_intent`, `intent_tampered` | high (score 1.0) |
+| `pattern_violation`: the commit adds a banned pattern on net | high (doesn't change the score) |
 
-Scope entries can be exact paths, directories (`src/webhooks/`) or globs
-(`tests/**/*.py`). Changes under `.tether/` never count as drift.
+Version bumps aren't new dependencies: a name that appears in both the removed and
+added lines is ignored. Merge commits are exempt, because the commits being merged
+were already checked.
+
+Scope entries and pattern paths can be exact paths, directories (`src/webhooks/`)
+or globs, where `**` matches any number of directories (`tests/**/*.py` matches
+`tests/a.py` and `tests/x/y/a.py`). Changes under `.tether/` never count as drift.
 
 ## Configuration
 
@@ -107,6 +163,7 @@ Scope entries can be exact paths, directories (`src/webhooks/`) or globs
 scope_threshold: 0.2        # pre-push blocks commits above this drift
 require_intent: true        # pre-push blocks commits with no Intent-Id
 block_on_dependencies: true # pre-push blocks commits that add dependencies
+block_on_patterns: true     # pre-push blocks commits that add banned patterns
 ```
 
 Commit `.tether/` (intents, config, registry). `tether.db` is git-ignored: it's

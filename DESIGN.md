@@ -67,17 +67,28 @@ Each score is 0.0 to 1.0 with findings attached.
 
 A commit's overall drift is a weighted combination, configurable per area.
 
-### 3. Pattern registry and ratchet (planned)
+### 3. Pattern registry and ratchet (implemented, regex detection)
 
 - `.tether/patterns.yaml`: each entry has `id`, `status` (approved | banned),
-  `detect` (regex or AST query), `instead`, `example` (a good file to copy) and
-  `reason`.
+  `regex` (Python syntax, matched per line; required for banned patterns), optional
+  `paths` globs, `instead`, `example` (a good file to copy) and `reason`. AST
+  queries are planned for patterns a regex can't express.
 - `.tether/ratchet.json`: committed count of each banned pattern. **Counts may only
-  go down.** pre-push blocks any change that raises one, whoever wrote it.
-- **Don't-copy labels:** files containing banned patterns are listed in an
-  agent-readable context file (for example `.tether/AGENTS.md`), so agents use the
-  approved example instead of the nearest legacy file. This breaks the
-  copy-the-nearest-code loop.
+  go down.** `tether ratchet --update` baselines new patterns and lowers limits
+  after cleanup, and refuses to raise them.
+- **Per commit:** a commit that adds a banned pattern on net gets a high
+  `pattern_violation` finding. Removed lines in the same commit cancel added ones,
+  so moving code isn't a violation.
+- **At push:** for each pushed ref, tether counts banned patterns at the tip and
+  compares them with the ratchet and registry from the remote's current commit
+  (or the tip itself for a new branch). It blocks if a count is above its limit,
+  if `ratchet.json` raises a limit, or if a banned pattern was removed or unbanned.
+  Taking the baseline from the remote means a push can't loosen its own rules;
+  loosening them takes an override, which is recorded.
+- **Don't-copy labels:** `tether context` writes `.tether/AGENTS.md` with approved
+  examples, banned patterns and their alternatives, and the files that still
+  contain banned patterns, so agents use the approved example instead of the
+  nearest legacy file. This breaks the copy-the-nearest-code loop.
 - **Learning (planned):** when the same kind of finding appears 3 or more times,
   tether proposes a registry entry, and `tether patterns review` accepts or rejects
   it. Clear-cut patterns graduate into lint rules: a correction should become a
@@ -99,7 +110,7 @@ A commit's overall drift is a weighted combination, configurable per area.
 | Risk | Protection |
 |---|---|
 | Agent rewrites the intent to match its code | Intent locked and hashed before code; tamper → score 1.0 |
-| Agent edits the check that judges it | Checks and registry live in `.tether/` and are reviewed as their own changes; a change can't weaken the ratchet it's measured by (planned) |
+| Agent edits the check that judges it | Checks and registry live in `.tether/` and are reviewed as their own changes; the push gate takes the ratchet and registry from the remote, so a push can't raise a limit or unban a pattern without a recorded override |
 | Same model writes and reviews | Reviewer model configured separately from the author; reviewer sees only intent + diff |
 | Noisy findings get ignored | Deterministic checks block; model findings need high confidence; track the rejected-finding rate (target < 10%) |
 | Overrides become routine | Every override records reason, who and which commits; the digest reports them |
@@ -116,11 +127,12 @@ A commit's overall drift is a weighted combination, configurable per area.
 
 ## Status
 
-**Implemented:** intent lock, scope drift, hooks, SQLite store, tests.
+**Implemented:** intent lock, scope drift, hooks, SQLite store, pattern registry
+and ratchet (regex detection), don't-copy context file, tests.
 
 **Planned, in rough order:**
-1. Pattern registry, ratchet, don't-copy context file; agent skill for drafting
-   intents.
+1. An intent review command, and an agent skill for drafting intents; overrides
+   recorded in git so the team can see them.
 2. Behavior and extra-work drift via a model adapter (author and reviewer models
    configured separately); cost limits (model checks only on medium/high-risk
    changes).

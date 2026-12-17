@@ -8,7 +8,7 @@ from pathlib import Path
 
 import yaml
 
-from tether import __version__, gitutil, hooks, intents, scope
+from tether import __version__, gitutil, hooks, intents, patterns, scope
 from tether.config import (
     DEFAULT_CONFIG,
     OWNERS_STUB,
@@ -230,6 +230,107 @@ def cmd_resolve(args: argparse.Namespace) -> int:
     return 0
 
 
+# patterns, ratchet and agent context -------------------------------------------
+
+def _registry(root: Path) -> patterns.Registry:
+    try:
+        return patterns.load(root)
+    except patterns.RegistryError as exc:
+        raise CliError(f".tether/patterns.yaml: {exc}") from exc
+
+
+def _note_untracked(root: Path, registry: patterns.Registry) -> None:
+    skipped = patterns.untracked_with_banned(root, registry)
+    if not skipped:
+        return
+    print(f"note: {len(skipped)} untracked file(s) contain banned patterns and weren't counted. "
+          "`git add` them if they belong in the repo:")
+    for path, ids in skipped.items():
+        print(f"  {path} ({', '.join(ids)})")
+
+
+def cmd_patterns_list(args: argparse.Namespace) -> int:
+    root = _root()
+    _require_init(root)
+    registry = _registry(root)
+    if not registry.patterns:
+        print("no patterns yet. Add some to .tether/patterns.yaml (see the examples there).")
+        return 0
+    counts = patterns.scan_worktree(root, registry).counts
+    ratchet = patterns.load_ratchet(root)
+    for p in registry.patterns:
+        if p.banned:
+            limit = ratchet.get(p.id)
+            limit_text = "no baseline" if limit is None else f"limit {limit}"
+            print(f"  banned    {p.id:<22} {counts[p.id]:>4} now, {limit_text}")
+        else:
+            example = f"  example: {p.example}" if p.example else ""
+            print(f"  approved  {p.id:<22}{example}")
+    return 0
+
+
+def cmd_patterns_scan(args: argparse.Namespace) -> int:
+    root = _root()
+    _require_init(root)
+    registry = _registry(root)
+    if not registry.banned:
+        print("no banned patterns to scan for")
+        return 0
+    result = patterns.scan_worktree(root, registry)
+    for p in registry.banned:
+        files = result.by_file[p.id]
+        print(f"{p.id}: {result.counts[p.id]} line(s) in {len(files)} file(s)")
+        for path, n in sorted(files.items(), key=lambda kv: (-kv[1], kv[0])):
+            print(f"  {n:>4}  {path}")
+    _note_untracked(root, registry)
+    return 0
+
+
+def cmd_ratchet(args: argparse.Namespace) -> int:
+    root = _root()
+    _require_init(root)
+    registry = _registry(root)
+    current = patterns.scan_worktree(root, registry).counts
+    ratchet = patterns.load_ratchet(root)
+    plan = patterns.plan_update(registry, current, ratchet)
+    for pid in sorted(plan.counts):
+        limit = ratchet.get(pid)
+        now = current.get(pid, 0)
+        state = "over limit" if limit is not None and now > limit else "ok"
+        limit_text = "none" if limit is None else str(limit)
+        print(f"  {pid:<22} now {now:>4}   limit {limit_text:>4}   {state}")
+    _note_untracked(root, registry)
+    if not args.update:
+        if plan.added or plan.lowered or plan.dropped:
+            print("run `tether ratchet --update` to record the new limits")
+        return 1 if plan.refused else 0
+    for pid, n in plan.added.items():
+        print(f"baselined {pid} at {n}")
+    for pid, (old, new) in plan.lowered.items():
+        print(f"lowered {pid}: {old} -> {new}")
+    for pid in plan.dropped:
+        print(f"dropped {pid} (no longer banned)")
+    for pid, (limit, now) in plan.refused.items():
+        print(f"refused to raise {pid}: {now} is above the limit of {limit}. Remove the new instances instead.")
+    patterns.save_ratchet(root, plan.counts)
+    print("wrote .tether/ratchet.json. Commit it so the new limits apply to everyone.")
+    return 1 if plan.refused else 0
+
+
+def cmd_context(args: argparse.Namespace) -> int:
+    root = _root()
+    _require_init(root)
+    registry = _registry(root)
+    scan = patterns.scan_worktree(root, registry)
+    path = patterns.write_context(root, registry, scan)
+    files = len(scan.files_with_banned())
+    print(f"wrote {path.relative_to(root)} ({len(registry.approved)} approved, "
+          f"{len(registry.banned)} banned, {files} file(s) marked don't-copy)")
+    print("point your agent at it, for example from CLAUDE.md or AGENTS.md: "
+          "\"Read .tether/AGENTS.md before writing code.\"")
+    return 0
+
+
 # hooks (called by the installed git hooks) ---------------------------------
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -254,7 +355,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"tether {__version__}")
     sub = parser.add_subparsers(
-        dest="command", required=True, metavar="{init,intent,check,status,resolve}"
+        dest="command", required=True,
+        metavar="{init,intent,check,status,resolve,patterns,ratchet,context}",
     )
 
     p = sub.add_parser("init", help="set up .tether/ and install git hooks")
@@ -302,6 +404,21 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("resolve", help="mark a finding resolved")
     p.add_argument("finding_id", type=int)
     p.set_defaults(func=cmd_resolve)
+
+    pat = sub.add_parser("patterns", help="list or scan the pattern registry")
+    psub = pat.add_subparsers(dest="patterns_command", required=True)
+    p = psub.add_parser("list", help="show approved and banned patterns with counts")
+    p.set_defaults(func=cmd_patterns_list)
+    p = psub.add_parser("scan", help="show where banned patterns appear")
+    p.set_defaults(func=cmd_patterns_scan)
+
+    p = sub.add_parser("ratchet", help="compare banned-pattern counts with their limits")
+    p.add_argument("--update", action="store_true",
+                   help="record new baselines and lower limits (never raises them)")
+    p.set_defaults(func=cmd_ratchet)
+
+    p = sub.add_parser("context", help="write .tether/AGENTS.md for coding agents")
+    p.set_defaults(func=cmd_context)
 
     p = sub.add_parser("hook")  # internal: called by installed git hooks
     p.add_argument("name", choices=hooks.HOOK_NAMES)

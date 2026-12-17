@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS findings (
     path TEXT,
     message TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'open',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    rule TEXT
 );
 CREATE TABLE IF NOT EXISTS overrides (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -51,6 +52,7 @@ class Finding:
     severity: str  # "low" | "medium" | "high"
     message: str
     path: str | None = None
+    rule: str | None = None  # e.g. the pattern id for a pattern_violation
 
 
 @dataclass(frozen=True)
@@ -62,12 +64,21 @@ class FindingRow:
     severity: str
     path: str | None
     message: str
+    rule: str | None = None
 
 
 class Store:
     def __init__(self, path: Path) -> None:
         self.conn = sqlite3.connect(path)
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        # Databases created before findings had a `rule` column.
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(findings)")}
+        if "rule" not in columns:
+            self.conn.execute("ALTER TABLE findings ADD COLUMN rule TEXT")
+            self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
@@ -110,17 +121,14 @@ class Store:
             (commit_sha, intent_id, scope_score, files_changed, now()),
         )
         self.conn.executemany(
-            "INSERT INTO findings(commit_sha, intent_id, kind, severity, path, message, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?)",
-            [(commit_sha, intent_id, f.kind, f.severity, f.path, f.message, now()) for f in findings],
+            "INSERT INTO findings(commit_sha, intent_id, kind, severity, path, message, rule, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (commit_sha, intent_id, f.kind, f.severity, f.path, f.message, f.rule, now())
+                for f in findings
+            ],
         )
         self.conn.commit()
-
-    def has_report(self, commit_sha: str) -> bool:
-        return (
-            self.conn.execute("SELECT 1 FROM reports WHERE commit_sha=?", (commit_sha,)).fetchone()
-            is not None
-        )
 
     def report_score(self, commit_sha: str) -> float | None:
         row = self.conn.execute(
@@ -136,7 +144,7 @@ class Store:
 
     def _findings(self, where: str, params: tuple[object, ...]) -> list[FindingRow]:
         rows = self.conn.execute(
-            "SELECT id, commit_sha, intent_id, kind, severity, path, message FROM findings "
+            "SELECT id, commit_sha, intent_id, kind, severity, path, message, rule FROM findings "
             f"{where} ORDER BY id",
             params,
         ).fetchall()

@@ -9,7 +9,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from tether import gitutil, scope
+from tether import gitutil, patterns, scope
 from tether.config import Config, db_path
 from tether.store import Store
 
@@ -66,6 +66,8 @@ def install(root: Path) -> InstallResult:
 # hook bodies -------------------------------------------------------------
 
 def commit_msg(root: Path, store: Store, message_file: Path) -> int:
+    if gitutil.merge_in_progress(root):
+        return 0  # merges are exempt from drift; their commits carry their own intents
     branch = gitutil.current_branch(root)
     intent_id = store.get_active(branch)
     if intent_id is None:
@@ -75,6 +77,11 @@ def commit_msg(root: Path, store: Store, message_file: Path) -> int:
             file=sys.stderr,
         )
         return 0
+    text = message_file.read_text()
+    if text and not text.endswith("\n"):
+        # Without a final newline, interpret-trailers glues the trailer onto the
+        # last line (git writes some messages, like merges, this way).
+        message_file.write_text(text + "\n")
     gitutil.git(
         "interpret-trailers", "--in-place", "--if-exists", "doNothing",
         "--trailer", f"Intent-Id: {intent_id}", str(message_file),
@@ -103,10 +110,17 @@ class PushDecision:
     blocked: bool
     reasons: list[str]
     commits: list[str]
+    notes: list[str]
 
 
-def _commits_for_push(root: Path, stdin_text: str) -> list[str]:
-    commits: list[str] = []
+@dataclass(frozen=True)
+class PushRef:
+    tip: str
+    base: str | None  # the remote's current commit, None for a new branch
+
+
+def _refs_for_push(stdin_text: str) -> list[PushRef]:
+    refs: list[PushRef] = []
     for line in stdin_text.splitlines():
         parts = line.split()
         if len(parts) != 4:
@@ -114,21 +128,33 @@ def _commits_for_push(root: Path, stdin_text: str) -> list[str]:
         _local_ref, local_sha, _remote_ref, remote_sha = parts
         if local_sha == gitutil.ZERO_SHA:
             continue  # branch deletion
-        if remote_sha == gitutil.ZERO_SHA:
-            out = gitutil.git("rev-list", "--reverse", local_sha, "--not", "--remotes", cwd=root)
+        refs.append(PushRef(local_sha, None if remote_sha == gitutil.ZERO_SHA else remote_sha))
+    return refs
+
+
+def _commits_for_push(root: Path, refs: list[PushRef]) -> list[str]:
+    commits: list[str] = []
+    for ref in refs:
+        if ref.base is None:
+            out = gitutil.git("rev-list", "--reverse", ref.tip, "--not", "--remotes", cwd=root)
         else:
-            out = gitutil.git("rev-list", "--reverse", f"{remote_sha}..{local_sha}", cwd=root)
+            out = gitutil.git("rev-list", "--reverse", f"{ref.base}..{ref.tip}", cwd=root)
         for sha in out.split():
             if sha not in commits:
                 commits.append(sha)
     return commits
 
 
-def evaluate_push(root: Path, store: Store, config: Config, commits: list[str]) -> PushDecision:
+def evaluate_push(
+    root: Path, store: Store, config: Config, commits: list[str], refs: list[PushRef] | None = None
+) -> PushDecision:
     reasons: list[str] = []
+    notes: list[str] = []
+    # Re-check every commit: reports cached at commit time can be stale (for
+    # example, an intent file that wasn't in the working tree yet). Checks are
+    # deterministic and fast, so the push gate always decides from fresh results.
+    scope.check(root, store, commits)
     for sha in commits:
-        if not store.has_report(sha):
-            scope.check(root, store, [sha])
         score = store.report_score(sha) or 0.0
         findings = store.findings_for(sha)
         kinds = {f.kind for f in findings}
@@ -142,16 +168,26 @@ def evaluate_push(root: Path, store: Store, config: Config, commits: list[str]) 
             continue
         if config.block_on_dependencies and "new_dependency" in kinds:
             reasons.append(f"{short}: adds a dependency the intent didn't ask for")
+        if config.block_on_patterns and "pattern_violation" in kinds:
+            ids = sorted({f.rule for f in findings if f.kind == "pattern_violation" and f.rule})
+            reasons.append(f"{short}: adds banned pattern(s): {', '.join(ids)}")
         if score > config.scope_threshold:
             reasons.append(
                 f"{short}: scope drift {score:.2f} is above threshold {config.scope_threshold:.2f}"
             )
-    return PushDecision(bool(reasons), reasons, commits)
+    for ref in refs or []:
+        result = patterns.check_push(root, ref.tip, ref.base)
+        reasons.extend(f"ratchet: {r}" for r in result.reasons)
+        notes.extend(result.notes)
+    return PushDecision(bool(reasons), reasons, commits, notes)
 
 
 def pre_push(root: Path, store: Store, config: Config, stdin_text: str) -> int:
-    commits = _commits_for_push(root, stdin_text)
-    decision = evaluate_push(root, store, config, commits)
+    refs = _refs_for_push(stdin_text)
+    commits = _commits_for_push(root, refs)
+    decision = evaluate_push(root, store, config, commits, refs)
+    for note in decision.notes:
+        print(f"tether: note: {note}", file=sys.stderr)
     if not decision.blocked:
         return 0
     override = os.environ.get("TETHER_OVERRIDE", "").strip()

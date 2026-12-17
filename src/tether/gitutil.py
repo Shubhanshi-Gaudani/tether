@@ -74,3 +74,68 @@ def commit_subject(root: Path, sha: str) -> str:
 
 def user_name(root: Path) -> str:
     return git("config", "user.name", cwd=root, check=False).strip() or "unknown"
+
+
+def parents(root: Path, sha: str) -> list[str]:
+    out = git("rev-list", "--parents", "-n", "1", sha, cwd=root).split()
+    return out[1:]
+
+
+def is_merge(root: Path, sha: str) -> bool:
+    return len(parents(root, sha)) > 1
+
+
+def merge_in_progress(root: Path) -> bool:
+    """True while `git merge` is creating a commit (commit-msg runs before HEAD moves)."""
+    path = Path(git("rev-parse", "--git-path", "MERGE_HEAD", cwd=root).strip())
+    path = path if path.is_absolute() else root / path
+    return path.exists()
+
+
+def tree_files(root: Path, sha: str) -> list[str]:
+    out = git("ls-tree", "-r", "--name-only", "-z", sha, cwd=root)
+    return [p for p in out.split("\0") if p]
+
+
+def tracked_files(root: Path) -> list[str]:
+    """Files git tracks: committed or staged with `git add`."""
+    out = git("ls-files", "-z", "--cached", cwd=root)
+    return [p for p in out.split("\0") if p]
+
+
+def untracked_files(root: Path) -> list[str]:
+    """New files git doesn't track yet, excluding gitignored ones."""
+    out = git("ls-files", "-z", "--others", "--exclude-standard", cwd=root)
+    return [p for p in out.split("\0") if p]
+
+
+def read_at(root: Path, sha: str, path: str) -> str | None:
+    """Contents of `path` at commit `sha`, or None if it doesn't exist there."""
+    proc = subprocess.run(
+        ["git", "show", f"{sha}:{path}"], cwd=root, capture_output=True, text=True
+    )
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def read_blobs(root: Path, sha: str, paths: list[str]) -> dict[str, bytes]:
+    """Read many files at one commit with a single `git cat-file --batch` process."""
+    if not paths:
+        return {}
+    request = "".join(f"{sha}:{p}\n" for p in paths).encode()
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"], cwd=root, input=request, capture_output=True
+    )
+    if proc.returncode != 0:
+        raise GitError(f"git cat-file failed: {proc.stderr.decode(errors='replace').strip()}")
+    data, result, pos = proc.stdout, {}, 0
+    for path in paths:
+        header_end = data.index(b"\n", pos)
+        header = data[pos:header_end].split()
+        pos = header_end + 1
+        if len(header) < 3:
+            continue  # "<name> missing": no content follows
+        size = int(header[2])
+        if header[1] == b"blob":
+            result[path] = data[pos:pos + size]
+        pos += size + 1  # skip the content and its trailing newline
+    return result
