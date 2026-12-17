@@ -18,7 +18,7 @@ block_on_dependencies: true # pre-push blocks commits that add dependencies
 """
 
 PATTERNS_STUB = """\
-# Pattern registry (week 2). Each entry is approved or banned.
+# Pattern registry (not implemented yet). Each entry is approved or banned.
 # - id: no-raw-sql
 #   status: banned
 #   detect: {regex: "cursor\\\\.execute\\\\(f\\""}
@@ -29,7 +29,7 @@ patterns: []
 """
 
 OWNERS_STUB = """\
-# Ownership areas (week 4), similar to CODEOWNERS.
+# Ownership areas (not implemented yet), similar to CODEOWNERS.
 # areas:
 #   - name: webhooks
 #     paths: ["src/webhooks/"]
