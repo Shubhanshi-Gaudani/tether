@@ -16,13 +16,18 @@ agent. tether moves human judgment to where it's cheap and measurable:
    pattern exist, and that number can only go down.
 4. **Gate the push.** Commits that drift past a threshold, add dependencies or
    banned patterns nobody asked for, or have no approved intent are blocked at
-   `git push`, with an override that records who overrode it and why.
+   `git push`. Overrides are allowed, and recorded in git so the whole team can
+   see who overrode what and why.
 
 Everything is local-first: git hooks plus a SQLite database in `.tether/`.
 
-> Status: early. Intent locking, scope drift, and the pattern registry and ratchet
-> work today. Behavior drift and owner digests are designed in
-> [DESIGN.md](DESIGN.md) but not built yet.
+> Status: early. Intent review and locking, scope drift, the pattern registry and
+> ratchet, overrides in git, and a Claude Code skill work today. Behavior drift and
+> owner digests are designed in [DESIGN.md](DESIGN.md) but not built yet.
+
+**Documentation:** [docs/](docs/README.md) has a getting-started guide, a
+tutorial on an example repo, use cases, a testing guide and troubleshooting. To
+see every feature run end to end in a throwaway repo: `examples/demo.sh`.
 
 ## Install
 
@@ -45,8 +50,9 @@ tether intent draft --id int_retry \
   --non-goal "No new dependencies" \
   --acceptance "Retries on 5xx only" --acceptance "Gives up after 3 tries"
 
-# You review and lock it, and make it active on this branch
-tether intent approve int_retry --use
+# You review it in your terminal: approve, edit or reject.
+# Approving locks it and makes it active on this branch.
+tether intent review int_retry
 
 # Work as usual; commits get an Intent-Id trailer and are checked after commit
 git commit -am "Add webhook retries"
@@ -69,8 +75,36 @@ acceptance: [Retries on 5xx only, Gives up after 3 tries]
 EOF
 ```
 
-If an intent is too vague to check (no scope or no acceptance checks), `approve`
-refuses and asks a clarifying question instead.
+`tether intent review` shows the intent in plain language and points out weak
+spots: a scope that covers a whole top-level folder or the whole repo, no
+non-goals, acceptance checks too vague to verify. An intent with no scope or no
+acceptance checks can't be approved at all.
+
+Approving needs a person at a terminal. Without one (a script, or an agent's
+shell), `review` only prints the intent and its weak spots, and `approve` refuses.
+Scripts can pass `tether intent approve <id> --non-interactive`; the intent then
+records `approved_via: non-interactive`, and `tether intent list` marks it
+`locked*`, so approvals that skipped a person stay visible.
+
+## Using it with Claude Code
+
+```bash
+tether skill install      # writes .claude/skills/tether-intent/SKILL.md
+tether context            # writes .tether/AGENTS.md (see below)
+```
+
+Commit both. Then, in Claude Code:
+
+```
+/tether-intent add retry with backoff to the webhook sender
+```
+
+Claude reads the current intents and `.tether/AGENTS.md`, drafts a narrow intent,
+checks it with `tether intent review`, and stops. You review it in your own
+terminal. Only then does Claude write code, and afterwards it runs
+`tether status` and reports what it finds. While the skill is active, Claude
+Code blocks it from approving intents, switching the active intent, setting
+`TETHER_OVERRIDE`, or using `--no-verify`.
 
 ## Patterns and the ratchet
 
@@ -115,14 +149,30 @@ From then on:
   alternatives, and the files that still contain banned patterns, so agents don't
   copy them. Point your agent at it from `CLAUDE.md` or `AGENTS.md`.
 
+## Overrides are shared
+
+`TETHER_OVERRIDE="reason" git push` lets a blocked push through. tether records the
+override in your local database and as a git note on each commit it let through
+(`refs/notes/tether`), then pushes the notes to the same remote. Notes don't change
+commits or history.
+
+```bash
+tether overrides            # overrides you have locally
+tether overrides --fetch    # fetch everyone's from origin first
+```
+
+If two people push notes at the same time, tether merges them before pushing. Set
+`share_overrides: false` to keep overrides local.
+
 ## Commands
 
 | Command | What it does |
 |---|---|
 | `tether init [--no-hooks]` | Create `.tether/` and install `commit-msg`, `post-commit`, `pre-push` hooks. Existing hooks are kept as `<hook>.pre-tether` and run first. |
 | `tether intent draft` | Draft an intent from flags or YAML (`-f file` or `-f -`). |
-| `tether intent approve <id> [--by NAME] [--use]` | Validate and lock an intent with a sha256 hash. |
-| `tether intent show <id>` / `list` | Print one intent / list all (`*` = active, `TAMPERED` = edited after locking). |
+| `tether intent review <id> [--no-use]` | Show an intent and its weak spots, then approve, edit or reject it. Approving locks it and makes it active. |
+| `tether intent approve <id> [--by NAME] [--no-use] [--non-interactive]` | Lock an intent without the review screen, and make it active. Needs a terminal unless `--non-interactive`, which is recorded. |
+| `tether intent show <id>` / `list` | Print one intent / list all (`*` = active, `locked*` = approved non-interactively, `TAMPERED` = edited after locking). |
 | `tether intent use <id>` | Make a locked intent the active one for the current branch. |
 | `tether check [REV or A..B] [--strict]` | Measure scope drift and store a report. |
 | `tether status` | Show open findings. |
@@ -131,6 +181,8 @@ From then on:
 | `tether patterns scan` | Show which files contain each banned pattern. |
 | `tether ratchet [--update]` | Compare counts with limits; `--update` baselines new patterns and lowers limits. |
 | `tether context` | Write `.tether/AGENTS.md` for coding agents. |
+| `tether overrides [--fetch [REMOTE]]` | List overrides recorded in git notes. |
+| `tether skill install [--force]` | Write the Claude Code skill to `.claude/skills/tether-intent/`. |
 
 ## What tether measures today
 
@@ -164,10 +216,14 @@ scope_threshold: 0.2        # pre-push blocks commits above this drift
 require_intent: true        # pre-push blocks commits with no Intent-Id
 block_on_dependencies: true # pre-push blocks commits that add dependencies
 block_on_patterns: true     # pre-push blocks commits that add banned patterns
+share_overrides: true       # overrides are pushed to the remote as git notes
 ```
 
-Commit `.tether/` (intents, config, registry). `tether.db` is git-ignored: it's
-your local history of reports, findings and overrides.
+Commit `.tether/` (intents, config, registry, ratchet, agent guide). `tether.db`
+is git-ignored: it's your local history of reports and findings. Overrides are in
+both `tether.db` and git notes.
+
+Only pushes of branches are checked. Pushing a tag or notes skips the gate.
 
 ## Inspiration
 

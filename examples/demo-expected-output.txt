@@ -1,0 +1,373 @@
+Building the demo in <DIR>
+
+==== Part 1: set up a repo with tether ====
+
+--- 1. Create the example repo and a local remote
+A bare repo stands in for GitHub, so pushes work offline.
+$ git log --oneline
+<sha> Initial webhook service
+
+--- 2. Install tether
+Creates .tether/ and installs three git hooks.
+$ tether init
+tether initialized in <DIR>/webhook-service/.tether
+  hooks installed: commit-msg, post-commit, pre-push
+$ ls .tether
+config.yaml
+intents
+owners.yaml
+patterns.yaml
+ratchet.json
+tether.db
+$ git add .tether && git commit -q -m 'Add tether' && git push -q origin main && echo pushed
+tether: no active intent for branch 'main'. Run `tether intent use <id>` so commits are tied to an intent.
+pushed
+(Commits that only change .tether/ need no intent, so this push passes.)
+
+==== Part 2: intents ====
+
+--- 3. A vague intent can't be approved
+No scope and no acceptance checks, so there's nothing to check the code against.
+$ tether intent draft --id int_vague --goal Improve\ webhooks
+drafted int_vague at .tether/intents/int_vague.yaml
+before this can be approved:
+  - Which files or directories is this change allowed to touch? (scope is empty)
+  - How will we know it's done? List at least one acceptance check. (acceptance is empty)
+$ tether intent approve int_vague --non-interactive
+tether: intent is too vague to lock:
+  - Which files or directories is this change allowed to touch? (scope is empty)
+  - How will we know it's done? List at least one acceptance check. (acceptance is empty)
+[exit 2]
+
+--- 4. Review shows weak spots
+Without a terminal, review only shows the intent; an agent sees this too.
+$ tether intent draft -f /tmp/tether-demo-intent.yaml
+drafted int_retry at .tether/intents/int_retry.yaml
+next: a person reviews it with `tether intent review int_retry`
+$ tether intent review int_retry < /dev/null
+Intent int_retry (draft)
+
+Goal: Add retry with backoff to the webhook sender
+
+May touch (scope):
+  - src/
+Must not (non-goals):
+  (none)
+Constraints:
+  (none)
+Done when (acceptance):
+  - works correctly
+
+  [!] Scope 'src/' is a whole top-level folder. Can it be narrower?
+  [!] No non-goals. Say what must not change, for example new dependencies, shared modules or refactors.
+  [!] Acceptance check 'works correctly' is vague. Could someone verify it from the result?
+  [i] No constraints. Add limits worth checking, like a max retry count or an existing util to reuse.
+
+To approve, a person runs `tether intent review int_retry` in their own terminal.
+
+--- 5. Fix the weak spots by redrafting
+Drafts can be redrafted until they're approved.
+$ tether intent draft -f /tmp/tether-demo-intent.yaml
+drafted int_retry at .tether/intents/int_retry.yaml
+next: a person reviews it with `tether intent review int_retry`
+$ tether intent review int_retry < /dev/null
+Intent int_retry (draft)
+
+Goal: Add retry with backoff to the webhook sender
+
+May touch (scope):
+  - src/webhooks/sender.py
+  - tests/test_sender.py
+Must not (non-goals):
+  - No new dependencies
+  - No changes to billing
+Constraints:
+  - At most 3 attempts
+Done when (acceptance):
+  - Retries only on 5xx responses
+  - Gives up after 3 attempts
+
+No weak spots found.
+
+To approve, a person runs `tether intent review int_retry` in their own terminal.
+
+--- 6. Approve it
+In a terminal you'd run 'tether intent review int_retry' and press a. The demo uses --non-interactive, which the intent records.
+$ tether intent approve int_retry --non-interactive
+locked int_retry (sha256:<hash>) approved by Alex Dev (non-interactive)
+active intent for 'main' is now int_retry
+$ tether intent list
+* int_retry      locked*   Add retry with backoff to the webhook sender
+  int_vague      draft     Improve webhooks
+locked* = approved with --non-interactive, not by a person at a terminal
+
+==== Part 3: scope drift ====
+
+--- 7. An in-scope commit
+The commit-msg hook adds an Intent-Id trailer; post-commit checks drift.
+$ git add -A && git commit -q -m 'Retry webhook sends on 5xx'
+$ git log -1 --format=%B
+Retry webhook sends on 5xx
+
+Intent-Id: int_retry
+
+$ tether check HEAD
+<sha>  Retry webhook sends on 5xx
+  intent: int_retry   files: 1   scope drift: 0.00
+
+--- 8. A commit that wanders out of scope
+Billing isn't in the intent's scope.
+$ git add -A && git commit -q -m 'Tweak log text'
+tether: 1 finding(s) on <sha> (scope drift 0.50). Run `tether status`.
+$ tether status
+active intent: int_retry
+1 open finding(s):
+  #1 <sha> [medium] out_of_scope: src/billing/charge.py file is outside the intent's scope
+
+--- 9. Resolve a finding once it's handled
+$ tether resolve 1
+resolved finding #1
+$ tether status
+active intent: int_retry
+no open findings
+
+==== Part 4: dependencies ====
+
+--- 10. A version bump isn't a new dependency
+This intent's scope is requirements.txt, so only the dependency check matters.
+$ tether intent approve int_deps --non-interactive
+locked int_deps (sha256:<hash>) approved by Alex Dev (non-interactive)
+active intent for 'main' is now int_deps
+$ printf 'requests==2.32.3\n' > requirements.txt && git add -A && git commit -q -m 'Bump requests' && tether check HEAD
+<sha>  Bump requests
+  intent: int_deps   files: 1   scope drift: 0.00
+
+--- 11. A new dependency is flagged
+$ printf 'requests==2.32.3\nhttpx==0.27.0\n' > requirements.txt && git add -A && git commit -q -m 'Add httpx' && tether check HEAD
+tether: 1 finding(s) on <sha> (scope drift 0.25). Run `tether status`.
+<sha>  Add httpx
+  intent: int_deps   files: 1   scope drift: 0.25
+  [high] new_dependency: requirements.txt adds dependency 'httpx'
+
+==== Part 5: the push gate and overrides ====
+
+--- 12. The push is blocked
+httpx was never asked for.
+$ git push origin main
+tether: push blocked:
+  - <sha>: adds a dependency the intent didn't ask for
+  - <sha>: scope drift 0.25 is above threshold 0.20
+Fix the drift, or push with TETHER_OVERRIDE="<reason>" to override (the reason is recorded).
+error: failed to push some refs to '<DIR>/remote.git'
+[exit 1]
+
+--- 13. Override it, with a reason
+The override is saved locally and as a git note, which is pushed to the remote.
+$ TETHER_OVERRIDE='httpx needed for the async client, agreed with Sam' git push -q origin main
+tether: push allowed by override (httpx needed for the async client, agreed with Sam). Recorded in git notes and shared with 'origin'.
+$ tether overrides
+<time>  Alex Dev: httpx needed for the async client, agreed with Sam
+    3 commit(s): <sha>, <sha>, <sha>
+
+==== Part 6: tamper detection ====
+
+--- 14. Edit a locked intent behind tether's back
+$ tether intent list
+* int_deps       locked*   Keep the requests library on a patched release
+  int_retry      TAMPERED  Add retry with backoff to the webhook sender
+  int_vague      draft     Improve webhooks
+locked* = approved with --non-interactive, not by a person at a terminal
+$ tether intent show int_retry
+tether: intent int_retry failed verification: its content was edited after it was locked (hash mismatch). Draft a new intent instead of editing a locked one.
+[exit 1]
+(Restored the original file.)
+
+==== Part 7: patterns and the ratchet ====
+
+--- 15. Register approved and banned patterns
+$ cat .tether/patterns.yaml | head -8
+patterns:
+  - id: no-print
+    status: banned
+    regex: '^\s*print\('
+    paths: ["src/**/*.py"]
+    instead: "Use log() from src/log.py"
+    example: src/log.py
+    reason: "print() output is lost in production"
+
+--- 16. Baseline the ratchet
+Today's counts become the limits. They can only go down.
+$ git add -A && tether ratchet --update
+  no-bare-except         now    1   limit none   ok
+  no-print               now    2   limit none   ok
+baselined no-bare-except at 1
+baselined no-print at 2
+wrote .tether/ratchet.json. Commit it so the new limits apply to everyone.
+$ tether patterns list
+  banned    no-print                  2 now, limit 2
+  banned    no-bare-except            1 now, limit 1
+  approved  structured-logging      example: src/log.py
+$ tether patterns scan
+no-print: 2 line(s) in 1 file(s)
+     2  src/billing/charge.py
+no-bare-except: 1 line(s) in 1 file(s)
+     1  src/billing/charge.py
+
+--- 17. Generate the agent guide
+$ tether context
+wrote .tether/AGENTS.md (1 approved, 2 banned, 1 file(s) marked don't-copy)
+point your agent at it, for example from CLAUDE.md or AGENTS.md: "Read .tether/AGENTS.md before writing code."
+$ cat .tether/AGENTS.md
+# Agent guide (generated by tether)
+
+<!-- Generated by `tether context`. Edit .tether/patterns.yaml instead of this file. -->
+
+## Before you write code
+
+Every change needs an approved intent. Draft one with `tether intent draft`,
+then stop and wait for a human to approve it. Stay inside its scope.
+
+## Approved patterns: copy these
+
+- **structured-logging**: follow `src/log.py`. One JSON line per event
+
+## Banned patterns: never add these
+
+- **no-print**: Use log() from src/log.py (see `src/log.py`). Why: print() output is lost in production
+- **no-bare-except**: Catch a specific exception, e.g. except ValueError:. Why: Bare except swallows real errors
+
+## Don't copy from these files
+
+They still contain banned patterns. Use the approved examples above instead.
+
+- `src/billing/charge.py` (no-print, no-bare-except)
+$ git add -A && git commit -q -m 'Add pattern registry' && git push -q origin main && echo pushed
+pushed
+
+--- 18. A commit that adds a banned pattern
+$ tether intent approve int_debug --non-interactive
+locked int_debug (sha256:<hash>) approved by Alex Dev (non-interactive)
+active intent for 'main' is now int_debug
+$ git add -A && git commit -q -m 'Debug payload size'
+tether: 1 finding(s) on <sha> (scope drift 0.00). Run `tether status`.
+$ git push origin main
+tether: push blocked:
+  - <sha>: adds banned pattern(s): no-print
+  - ratchet: 'no-print' count is 3, above the ratchet limit of 2
+Fix the drift, or push with TETHER_OVERRIDE="<reason>" to override (the reason is recorded).
+error: failed to push some refs to '<DIR>/remote.git'
+[exit 1]
+
+--- 19. Fix the commit itself
+tether checks every commit you push, so amend the commit rather than adding a fix on top.
+$ git add -A && git commit -q --amend --no-edit && tether check HEAD && git push -q origin main && echo pushed
+<sha>  Debug payload size
+  intent: int_debug   files: 1   scope drift: 0.00
+pushed
+
+--- 20. Moving legacy code isn't a violation
+Removed lines cancel added ones in the same commit.
+$ tether intent approve int_move --non-interactive
+locked int_move (sha256:<hash>) approved by Alex Dev (non-interactive)
+active intent for 'main' is now int_move
+$ git mv src/billing/charge.py src/billing/payments.py && git commit -q -m 'Rename charge to payments' && tether check HEAD
+<sha>  Rename charge to payments
+  intent: int_move   files: 2   scope drift: 0.00
+
+--- 21. Cleaning up lowers the limits
+$ git add -A && tether ratchet --update
+  no-bare-except         now    0   limit    1   ok
+  no-print               now    1   limit    2   ok
+lowered no-bare-except: 1 -> 0
+lowered no-print: 2 -> 1
+wrote .tether/ratchet.json. Commit it so the new limits apply to everyone.
+$ git add -A && git commit -q -m 'Use log() and a specific exception in billing' && git push -q origin main && echo pushed
+pushed
+
+--- 22. Raising a limit is blocked
+The push gate reads the limits from the remote, not from your commit.
+$ git add -A && git commit -q -m 'Loosen the ratchet' && git push origin main
+tether: push blocked:
+  - ratchet: ratchet.json raises the limit for 'no-print' from 1 to 10
+Fix the drift, or push with TETHER_OVERRIDE="<reason>" to override (the reason is recorded).
+error: failed to push some refs to '<DIR>/remote.git'
+[exit 1]
+
+--- 23. Unbanning a pattern is blocked too
+$ git add -A && git commit -q -m 'Allow print' && git push origin main
+tether: push blocked:
+  - ratchet: banned pattern 'no-print' was removed or unbanned in patterns.yaml
+Fix the drift, or push with TETHER_OVERRIDE="<reason>" to override (the reason is recorded).
+error: failed to push some refs to '<DIR>/remote.git'
+[exit 1]
+
+==== Part 8: branches and merges ====
+
+--- 24. Work on a feature branch
+Active intents are per branch, so set one on the new branch.
+$ tether intent approve int_timeout --non-interactive
+locked int_timeout (sha256:<hash>) approved by Alex Dev (non-interactive)
+active intent for 'configurable-timeout' is now int_timeout
+$ git add -A && git commit -q -m 'Configurable timeout' && tether check HEAD
+<sha>  Configurable timeout
+  intent: int_timeout   files: 1   scope drift: 0.00
+
+--- 25. Merge it
+Merge commits are exempt: the commits being merged were already checked.
+$ git merge -q --no-ff --no-edit configurable-timeout && tether check HEAD && git push -q origin main && echo pushed
+<sha>  Merge branch 'configurable-timeout'
+  intent: no intent   files: 0   scope drift: 0.00
+pushed
+
+==== Part 9: a teammate ====
+
+--- 26. A teammate clones the repo
+Hooks aren't cloned, so they run tether init once.
+$ tether init
+tether initialized in <DIR>/teammate/.tether
+  hooks installed: commit-msg, post-commit, pre-push
+$ tether overrides
+no overrides recorded
+$ tether overrides --fetch
+<time>  Alex Dev: httpx needed for the async client, agreed with Sam
+    3 commit(s): <sha>, <sha>, <sha>
+
+--- 27. The teammate's push is blocked, and they override it
+An empty commit has no intent. Both people's notes end up merged on the remote.
+$ git commit -q --allow-empty -m 'Release prep' && git push origin main
+tether: no active intent for branch 'main'. Run `tether intent use <id>` so commits are tied to an intent.
+tether: 1 finding(s) on <sha> (scope drift 1.00). Run `tether status`.
+tether: push blocked:
+  - <sha>: no Intent-Id trailer
+Fix the drift, or push with TETHER_OVERRIDE="<reason>" to override (the reason is recorded).
+error: failed to push some refs to '<DIR>/remote.git'
+[exit 1]
+$ TETHER_OVERRIDE='release prep, no code change' git push -q origin main
+tether: push allowed by override (release prep, no code change). Recorded in git notes and shared with 'origin'.
+$ tether overrides --fetch
+<time>  Sam Lee: release prep, no code change
+    1 commit(s): <sha>
+<time>  Alex Dev: httpx needed for the async client, agreed with Sam
+    3 commit(s): <sha>, <sha>, <sha>
+
+==== Part 10: Claude Code ====
+
+--- 28. Install the skill
+$ tether skill install
+wrote .claude/skills/tether-intent/SKILL.md
+Commit it so everyone's Claude Code gets it. In Claude Code, run /tether-intent <task>.
+While the skill runs, Claude can't approve intents, switch the active intent, override tether or skip hooks.
+$ sed -n '1,7p' .claude/skills/tether-intent/SKILL.md
+---
+name: tether-intent
+description: Draft a tether intent for a coding task, then stop until a person approves it, before writing any code. Use for any code change in a repo that has a .tether/ folder, or when the user types /tether-intent.
+argument-hint: [what you want changed]
+allowed-tools: Bash(tether intent draft *) Bash(tether intent review *) Bash(tether intent show *) Bash(tether intent list*) Bash(tether check*) Bash(tether status*) Bash(tether patterns *)
+disallowed-tools: Bash(tether intent approve *) Bash(tether intent use *) Bash(TETHER_OVERRIDE=*) Bash(git push --no-verify*) Bash(git commit --no-verify*) Bash(script *) Bash(expect *) Bash(unbuffer *)
+---
+(In Claude Code, run: /tether-intent add a max payload size to the webhook sender)
+
+==== Done ====
+The demo repo is in <DIR>/webhook-service
+Its remote is <DIR>/remote.git and the teammate's clone is <DIR>/teammate.
+Delete <DIR> when you're finished.

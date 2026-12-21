@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import os
+import shlex
+import subprocess
 import sys
+from importlib import resources
 from pathlib import Path
 
 import yaml
 
-from tether import __version__, gitutil, hooks, intents, patterns, scope
+from tether import __version__, gitutil, hooks, intents, notes, patterns, review, scope
 from tether.config import (
     DEFAULT_CONFIG,
     OWNERS_STUB,
@@ -106,24 +110,81 @@ def cmd_intent_draft(args: argparse.Namespace) -> int:
         for q in questions:
             print(f"  - {q}")
     else:
-        print(f"review it, then run: tether intent approve {intent.id}")
+        print(f"next: a person reviews it with `tether intent review {intent.id}`")
     return 0
+
+
+NEEDS_A_PERSON = (
+    "approving an intent needs a person at a terminal. Run `tether intent review {id}` "
+    "in your own terminal. Scripts can pass --non-interactive; the intent records that "
+    "no person approved it interactively."
+)
+
+
+def _interactive() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def cmd_intent_approve(args: argparse.Namespace) -> int:
     root = _root()
     _require_init(root)
+    if not args.non_interactive and not _interactive():
+        print(f"tether: {NEEDS_A_PERSON.format(id=args.id)}", file=sys.stderr)
+        return 2
     approver = args.by or gitutil.user_name(root)
+    via = "non-interactive" if args.non_interactive else "terminal"
     try:
-        intent = intents.approve(root, args.id, approver)
+        intent = intents.approve(root, args.id, approver, via=via)
     except intents.IntentError as exc:
         print(f"tether: {exc}", file=sys.stderr)
         return 2
-    print(f"locked {intent.id} ({intent.hash}) approved by {intent.approved_by}")
-    if args.use:
+    print(f"locked {intent.id} ({intent.hash}) approved by {intent.approved_by} ({via})")
+    if not args.no_use:
         with hooks.open_store(root) as store:
             store.set_active(gitutil.current_branch(root), intent.id)
         print(f"active intent for '{gitutil.current_branch(root)}' is now {intent.id}")
+    return 0
+
+
+def _open_editor(path: Path) -> None:
+    command = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
+    subprocess.call([*shlex.split(command), str(path)])
+
+
+def cmd_intent_review(args: argparse.Namespace) -> int:
+    root = _root()
+    _require_init(root)
+    try:
+        intent = intents.load(root, args.id)
+    except intents.IntentError as exc:
+        raise CliError(str(exc)) from exc
+    if intent.locked:
+        raise CliError(f"intent {intent.id} is already locked. Draft a new intent to change it.")
+    if not _interactive():
+        # Agents and scripts get the same view and weak spots, but can't approve.
+        print(review.render(intent))
+        print()
+        print(review.render_weaknesses(review.lint(intent, root)))
+        print()
+        print(f"To approve, a person runs `tether intent review {intent.id}` in their own terminal.")
+        return 0
+    approver = args.by or gitutil.user_name(root)
+    try:
+        result = review.run(root, intent.id, approver, ask=input, edit=_open_editor)
+    except (intents.IntentError, EOFError, KeyboardInterrupt) as exc:
+        raise CliError(str(exc) or "review cancelled") from exc
+    if result.outcome == "approved":
+        print(f"locked {result.intent.id} ({result.intent.hash}) approved by {approver}")
+        if not args.no_use:
+            with hooks.open_store(root) as store:
+                store.set_active(gitutil.current_branch(root), result.intent.id)
+            print(f"active intent for '{gitutil.current_branch(root)}' is now {result.intent.id}")
+    elif result.outcome == "rejected":
+        print(f"rejected {result.intent.id}: {result.intent.rejected_reason}")
+        print("The agent can redraft it with `tether intent draft --id "
+              f"{result.intent.id} ...` or draft a new one.")
+    else:
+        print(f"left {intent.id} as a draft")
     return 0
 
 
@@ -149,10 +210,14 @@ def cmd_intent_list(args: argparse.Namespace) -> int:
         return 0
     for intent in items:
         status = intent.status
-        if intent.locked and intent.hash != intent.compute_hash():
+        if intent.tamper_problem():
             status = "TAMPERED"
+        elif intent.locked and intent.approved_via == "non-interactive":
+            status = "locked*"
         marker = "*" if intent.id == active else " "
         print(f"{marker} {intent.id:<14} {status:<9} {intent.goal}")
+    if any(i.locked and i.approved_via == "non-interactive" for i in items):
+        print("locked* = approved with --non-interactive, not by a person at a terminal")
     return 0
 
 
@@ -331,6 +396,54 @@ def cmd_context(args: argparse.Namespace) -> int:
     return 0
 
 
+# overrides ------------------------------------------------------------------
+
+def cmd_overrides(args: argparse.Namespace) -> int:
+    root = _root()
+    _require_init(root)
+    if args.fetch:
+        if not notes.fetch(root, args.fetch):
+            print(f"no overrides on '{args.fetch}' yet (or it couldn't be reached)")
+    items = notes.list_all(root)
+    if not items:
+        print("no overrides recorded")
+        return 0
+    for o in items:
+        shas = ", ".join(sha[:8] for sha in o.commits[:5])
+        more = f" and {len(o.commits) - 5} more" if len(o.commits) > 5 else ""
+        print(f"{o.at}  {o.by}: {o.reason}")
+        print(f"    {len(o.commits)} commit(s): {shas}{more}")
+    return 0
+
+
+# agent skill ----------------------------------------------------------------
+
+SKILL_PATH = Path(".claude/skills/tether-intent/SKILL.md")
+
+
+def cmd_skill_install(args: argparse.Namespace) -> int:
+    root = _root()
+    _require_init(root)
+    content = resources.files("tether").joinpath("data/claude_skill.md").read_text()
+    target = root / SKILL_PATH
+    if target.exists():
+        if target.read_text() == content:
+            print(f"{SKILL_PATH} is already up to date")
+            return 0
+        if not args.force:
+            raise CliError(
+                f"{SKILL_PATH} exists and differs from tether's version. "
+                "Re-run with --force to replace it."
+            )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content)
+    print(f"wrote {SKILL_PATH}")
+    print("Commit it so everyone's Claude Code gets it. In Claude Code, run /tether-intent <task>.")
+    print("While the skill runs, Claude can't approve intents, switch the active intent, "
+          "override tether or skip hooks.")
+    return 0
+
+
 # hooks (called by the installed git hooks) ---------------------------------
 
 def cmd_hook(args: argparse.Namespace) -> int:
@@ -343,7 +456,8 @@ def cmd_hook(args: argparse.Namespace) -> int:
         if args.name == "post-commit":
             return hooks.post_commit(root, store)
         if args.name == "pre-push":
-            return hooks.pre_push(root, store, load_config(root), sys.stdin.read())
+            remote = args.args[0] if args.args else None
+            return hooks.pre_push(root, store, load_config(root), sys.stdin.read(), remote)
     raise CliError(f"unknown hook {args.name}")
 
 
@@ -356,7 +470,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"tether {__version__}")
     sub = parser.add_subparsers(
         dest="command", required=True,
-        metavar="{init,intent,check,status,resolve,patterns,ratchet,context}",
+        metavar="{init,intent,check,status,resolve,patterns,ratchet,context,skill,overrides}",
     )
 
     p = sub.add_parser("init", help="set up .tether/ and install git hooks")
@@ -376,10 +490,21 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--file", "-f", help="YAML file with intent fields, or - for stdin")
     p.set_defaults(func=cmd_intent_draft)
 
-    p = isub.add_parser("approve", help="validate and lock an intent")
+    p = isub.add_parser("review", help="review an intent, then approve, edit or reject it")
     p.add_argument("id")
     p.add_argument("--by", help="approver name (defaults to git user.name)")
-    p.add_argument("--use", action="store_true", help="also make it the active intent")
+    p.add_argument("--no-use", action="store_true", help="don't make it the active intent")
+    p.set_defaults(func=cmd_intent_review)
+
+    p = isub.add_parser("approve", help="validate and lock an intent (needs a terminal)")
+    p.add_argument("id")
+    p.add_argument("--by", help="approver name (defaults to git user.name)")
+    p.add_argument("--no-use", action="store_true", help="don't make it the active intent")
+    # Making the intent active is now the default, as with `review`. --use is
+    # kept so older scripts still work; it changes nothing.
+    p.add_argument("--use", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--non-interactive", action="store_true",
+                   help="approve without a terminal (recorded on the intent)")
     p.set_defaults(func=cmd_intent_approve)
 
     p = isub.add_parser("show", help="print an intent")
@@ -419,6 +544,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("context", help="write .tether/AGENTS.md for coding agents")
     p.set_defaults(func=cmd_context)
+
+    p = sub.add_parser("overrides", help="list overrides recorded in git notes")
+    p.add_argument("--fetch", nargs="?", const="origin", metavar="REMOTE",
+                   help="first fetch overrides from a remote (default: origin)")
+    p.set_defaults(func=cmd_overrides)
+
+    skill = sub.add_parser("skill", help="install the Claude Code skill")
+    ssub = skill.add_subparsers(dest="skill_command", required=True)
+    p = ssub.add_parser("install", help="write .claude/skills/tether-intent/SKILL.md")
+    p.add_argument("--force", action="store_true", help="replace an existing, different copy")
+    p.set_defaults(func=cmd_skill_install)
 
     p = sub.add_parser("hook")  # internal: called by installed git hooks
     p.add_argument("name", choices=hooks.HOOK_NAMES)

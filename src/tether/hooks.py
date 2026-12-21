@@ -9,9 +9,9 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from tether import gitutil, patterns, scope
+from tether import gitutil, notes, patterns, scope
 from tether.config import Config, db_path
-from tether.store import Store
+from tether.store import Store, now
 
 HOOK_NAMES = ("commit-msg", "post-commit", "pre-push")
 MARKER = "# tether-managed hook"
@@ -125,9 +125,11 @@ def _refs_for_push(stdin_text: str) -> list[PushRef]:
         parts = line.split()
         if len(parts) != 4:
             continue
-        _local_ref, local_sha, _remote_ref, remote_sha = parts
+        local_ref, local_sha, _remote_ref, remote_sha = parts
         if local_sha == gitutil.ZERO_SHA:
             continue  # branch deletion
+        if not local_ref.startswith("refs/heads/"):
+            continue  # tags and notes carry no new work to check
         refs.append(PushRef(local_sha, None if remote_sha == gitutil.ZERO_SHA else remote_sha))
     return refs
 
@@ -163,8 +165,10 @@ def evaluate_push(
             if config.require_intent:
                 reasons.append(f"{short}: no Intent-Id trailer")
             continue
-        if kinds & {"intent_tampered", "unknown_intent", "unapproved_intent"}:
-            reasons.append(f"{short}: intent is tampered, unknown or not locked")
+        bad_intent = [f for f in findings
+                      if f.kind in {"intent_tampered", "unknown_intent", "unapproved_intent"}]
+        if bad_intent:
+            reasons.append(f"{short}: {bad_intent[0].message}")
             continue
         if config.block_on_dependencies and "new_dependency" in kinds:
             reasons.append(f"{short}: adds a dependency the intent didn't ask for")
@@ -182,7 +186,7 @@ def evaluate_push(
     return PushDecision(bool(reasons), reasons, commits, notes)
 
 
-def pre_push(root: Path, store: Store, config: Config, stdin_text: str) -> int:
+def pre_push(root: Path, store: Store, config: Config, stdin_text: str, remote: str | None = None) -> int:
     refs = _refs_for_push(stdin_text)
     commits = _commits_for_push(root, refs)
     decision = evaluate_push(root, store, config, commits, refs)
@@ -192,8 +196,12 @@ def pre_push(root: Path, store: Store, config: Config, stdin_text: str) -> int:
         return 0
     override = os.environ.get("TETHER_OVERRIDE", "").strip()
     if override:
-        store.record_override(decision.commits, override, gitutil.user_name(root))
-        print(f"tether: push allowed by override ({override}). Recorded.", file=sys.stderr)
+        who, when = gitutil.user_name(root), now()
+        store.record_override(decision.commits, override, who)
+        notes.record(root, decision.commits, override, who, when)
+        shared = bool(remote) and config.share_overrides and notes.share(root, remote)
+        where = f"in git notes and shared with '{remote}'" if shared else "in git notes"
+        print(f"tether: push allowed by override ({override}). Recorded {where}.", file=sys.stderr)
         return 0
     print("tether: push blocked:", file=sys.stderr)
     for reason in decision.reasons:

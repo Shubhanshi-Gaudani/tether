@@ -16,6 +16,7 @@ scope_threshold: 0.2        # pre-push blocks commits whose scope drift is above
 require_intent: true        # pre-push blocks commits with no Intent-Id trailer
 block_on_dependencies: true # pre-push blocks commits that add dependencies
 block_on_patterns: true     # pre-push blocks commits that add banned patterns
+share_overrides: true       # overrides are pushed to the remote as git notes
 """
 
 PATTERNS_STUB = """\
@@ -56,6 +57,7 @@ class Config:
     require_intent: bool = True
     block_on_dependencies: bool = True
     block_on_patterns: bool = True
+    share_overrides: bool = True
 
 
 def tether_dir(root: Path) -> Path:
@@ -84,4 +86,5 @@ def load_config(root: Path) -> Config:
         require_intent=bool(data.get("require_intent", True)),
         block_on_dependencies=bool(data.get("block_on_dependencies", True)),
         block_on_patterns=bool(data.get("block_on_patterns", True)),
+        share_overrides=bool(data.get("share_overrides", True)),
     )

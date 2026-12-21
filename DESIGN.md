@@ -49,10 +49,44 @@ prompt → agent drafts intent → human approves (locked, hashed)
   it scores 1.0.
 - Approval refuses vague intents (no goal, scope or acceptance) and prints
   clarifying questions. Narrowing the request is the cheapest place to cut drift.
+- **Review (implemented):** `tether intent review` shows the intent in plain
+  language, flags weak spots (whole-folder or whole-repo scope, no non-goals,
+  vague acceptance checks), and loops approve / edit / reject. A rejected intent
+  keeps its reason so the agent can redraft.
+- **Approval hash (implemented):** locking also hashes the content hash together
+  with `approved_by`, `approved_at` and `approved_via`. Editing any of them, or
+  deleting the hash, makes the intent `TAMPERED`, the same as editing the content.
+  Both hashes catch edits, not forgery: anyone who can run Python can recompute
+  them. What a forger can't hide is the change to `.tether/intents/` in the diff.
+- **Terminal check (implemented, a speed bump):** `approve` and interactive
+  `review` refuse to run without a terminal, unless `--non-interactive` is
+  passed, which is recorded as `approved_via: non-interactive` and shown as
+  `locked*`. This stops an agent from approving by accident. It does **not** stop
+  one that tries: `script -q /dev/null tether intent approve X` (or `expect`, or
+  a Python pty) fakes a terminal, and the intent then records
+  `approved_via: terminal`. Don't read `approved_via` as proof that a person
+  approved.
 - One active intent per branch (in SQLite, local to the developer).
-- **Planned:** a Claude Code skill (`/tether-intent`) and Codex equivalent that
-  draft the intent from the session and stop for approval before writing code.
-  Optionally read agentsview sessions to pre-fill intents.
+- **Agent skill (implemented for Claude Code, also a speed bump):**
+  `tether skill install` writes `/tether-intent`. It drafts the intent, runs
+  `review` to see weak spots, and stops for approval. Its `disallowed-tools` deny
+  approving, switching the active intent, overrides, `--no-verify`, and the
+  common terminal fakers (`script`, `expect`, `unbuffer`) while it runs. These are
+  Claude Code Bash rules, which match the command text Claude writes. Claude
+  Code's own docs say they aren't a security boundary: they don't match
+  `bash -c '…'`, a full path such as `/path/to/venv/bin/tether`, or
+  `python -m tether`. They stop the obvious form and make a workaround
+  deliberate and visible in the transcript. A Codex equivalent and pre-filling
+  intents from agentsview sessions are planned.
+
+**What actually enforces approval today:** nothing local can, because the agent
+runs with your permissions on your machine. tether's job is to make self-approval
+visible rather than impossible: intent files are committed, so every approval,
+and any edit to one, shows up in the diff and in code review, and the hashes make
+hand edits stand out. Making approval impossible to fake needs a step the agent
+can't reach: approving in a pull request review on the hosting service, or
+signing approvals with a key that needs a person (a passphrase or hardware
+prompt), checked in CI. Both are planned (see Status).
 
 ### 2. Four drift scores
 
@@ -61,7 +95,7 @@ Each score is 0.0 to 1.0 with findings attached.
 | Score | Method | Model? | Status |
 |---|---|---|---|
 | Scope | Files changed vs. `scope`; new dependencies vs. non-goals | No | Implemented |
-| Patterns | New code matched against banned patterns (regex, then AST via tree-sitter or `ast`) | Mostly no | Planned |
+| Patterns | New code matched against banned patterns (regex; AST via tree-sitter or `ast` later) | No | Implemented (regex) |
 | Behavior | A different model reads only the diff, writes what it believes the change does, and compares that with `goal` + `acceptance` (back-translation, as in Meta's ARCTIC) | Yes | Planned |
 | Extra work | Unrequested additions: new abstractions, config flags, refactors outside scope. Heuristics first, model confirms | Partly | Planned |
 
@@ -110,10 +144,11 @@ A commit's overall drift is a weighted combination, configurable per area.
 | Risk | Protection |
 |---|---|
 | Agent rewrites the intent to match its code | Intent locked and hashed before code; tamper → score 1.0 |
+| Agent approves its own intent | Terminal check and skill rules stop the obvious ways; approval details are hashed; every approval is a committed file that shows in review. Not prevented: see "What actually enforces approval today" |
 | Agent edits the check that judges it | Checks and registry live in `.tether/` and are reviewed as their own changes; the push gate takes the ratchet and registry from the remote, so a push can't raise a limit or unban a pattern without a recorded override |
 | Same model writes and reviews | Reviewer model configured separately from the author; reviewer sees only intent + diff |
 | Noisy findings get ignored | Deterministic checks block; model findings need high confidence; track the rejected-finding rate (target < 10%) |
-| Overrides become routine | Every override records reason, who and which commits; the digest reports them |
+| Overrides become routine | Every override records reason, who and which commits, as git notes pushed to the remote so the team sees them; the digest will report them |
 | Registry bloat | Entries must earn their place through repeated findings; unused entries expire |
 
 ## Metrics tether optimizes
@@ -127,21 +162,28 @@ A commit's overall drift is a weighted combination, configurable per area.
 
 ## Status
 
-**Implemented:** intent lock, scope drift, hooks, SQLite store, pattern registry
-and ratchet (regex detection), don't-copy context file, tests.
+**Implemented:** intent review and lock, scope drift, hooks, SQLite store,
+pattern registry and ratchet (regex detection), don't-copy context file,
+overrides in git notes, Claude Code skill, tests.
 
 **Planned, in rough order:**
-1. An intent review command, and an agent skill for drafting intents; overrides
-   recorded in git so the team can see them.
-2. Behavior and extra-work drift via a model adapter (author and reviewer models
+1. Behavior and extra-work drift via a model adapter (author and reviewer models
    configured separately); cost limits (model checks only on medium/high-risk
    changes).
-3. Owner digest, pattern learning, per-area thresholds.
+2. Owner digest, pattern learning, per-area thresholds.
+3. Approvals an agent can't fake: approving intents through pull request review,
+   or signing them with a key that needs a person, verified in CI. A CI mode so
+   checks can't be skipped with `--no-verify`.
 
 ## Storage
 
 `.tether/tether.db` (git-ignored) holds `active_intent`, `reports` (one per commit),
-`findings` (open/resolved) and `overrides`. Re-checking a commit replaces its report.
+`findings` (open/resolved, with the pattern id as `rule`) and `overrides`.
+Re-checking a commit replaces its report.
+
+Overrides are also git notes under `refs/notes/tether`: one JSON line per override
+on each commit it let through. They're pushed to the remote on override and merged
+with `cat_sort_uniq` when two people push notes at once.
 
 ## Inspiration
 

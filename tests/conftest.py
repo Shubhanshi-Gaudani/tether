@@ -87,7 +87,7 @@ def approved_intent(repo: Repo, intent_id: str, *scope: str, non_goals: tuple[st
         args += ["--non-goal", n]
     out = repo.tether(*args)
     assert out.returncode == 0, out.stderr
-    out = repo.tether("intent", "approve", intent_id, "--use")
+    out = repo.tether("intent", "approve", intent_id, "--non-interactive")
     assert out.returncode == 0, out.stderr
 
 
